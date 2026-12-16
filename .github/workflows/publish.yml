@@ -40,9 +40,180 @@ jobs:
     permissions:
       contents: read
 
-  publish:
+  windows-sign-input:
     needs: server
-    if: ${{ github.event.inputs.use_self_hosted != 'true' }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+      artifact-digest: ${{ steps.unsigned.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: server-x86_64-pc-windows-msvc
+          path: .build/win-dist
+      - name: Stage exact policy PE files
+        run: |
+          set -euo pipefail
+          mkdir -p unsigned/bin/Windows unsigned/ort
+          found="$(find .build/win-dist -type f \( -iname '*.exe' -o -iname '*.dll' \) -printf '%P\n' | sort)"
+          expected="$(printf '%s\n' bin/Windows/ai00-server.exe ort/onnxruntime.dll)"
+          if [ "$found" != "$expected" ]; then
+            echo "Unexpected PE set in Windows package:" >&2
+            echo "$found" >&2
+            exit 1
+          fi
+          cp .build/win-dist/bin/Windows/ai00-server.exe unsigned/bin/Windows/ai00-server.exe
+          cp .build/win-dist/ort/onnxruntime.dll unsigned/ort/onnxruntime.dll
+          cp Ai00/Resources/bin/Windows/converter.exe unsigned/bin/Windows/converter.exe
+      - name: Upload unsigned PE files
+        id: unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: unsigned
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  windows-sign:
+    needs: windows-sign-input
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    uses: miyako/4d-windows-signing/.github/workflows/sign-windows.yml@64b109de5473650452815bffe045dc2006abfaf4
+    with:
+      unsigned-artifact-id: ${{ needs.windows-sign-input.outputs.artifact-id }}
+      unsigned-artifact-digest: ${{ needs.windows-sign-input.outputs.artifact-digest }}
+
+  windows-sign-package:
+    needs: [server, windows-sign]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: server-x86_64-pc-windows-msvc
+          path: .build/package
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.windows-sign.outputs.signed-artifact-id }}
+          path: ${{ runner.temp }}/signed-artifact
+          merge-multiple: true
+      - name: Repack Windows resources with signed executables
+        env:
+          UNSIGNED_ARTIFACT_ID: ${{ needs.windows-sign-input.outputs.artifact-id }}
+          UNSIGNED_ARTIFACT_DIGEST: ${{ needs.windows-sign-input.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, shutil
+          from pathlib import Path
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "signed-artifact"
+          evidence = json.loads((root / "evidence.json").read_text(encoding="utf-8"))
+          source = evidence.get("source") or {}
+          want = {
+              "repository": "miyako/ai00",
+              "repository_id": os.environ["GITHUB_REPOSITORY_ID"],
+              "owner_id": "1725068",
+              "ref": "refs/heads/main",
+              "event": "workflow_dispatch",
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "artifact_id": os.environ["UNSIGNED_ARTIFACT_ID"],
+              "commit": os.environ["GITHUB_SHA"],
+          }
+          bad = [k for k, v in want.items() if str(source.get(k)) != v]
+          digest = os.environ["UNSIGNED_ARTIFACT_DIGEST"].removeprefix("sha256:")
+          if bad or str(source.get("artifact_sha256", "")).removeprefix("sha256:") != digest:
+              raise SystemExit(f"signing evidence does not match this run: {bad or ['artifact_sha256']}")
+          files = {item.get("path"): item for item in evidence.get("files", [])}
+          expected = {"bin/Windows/ai00-server.exe", "ort/onnxruntime.dll", "bin/Windows/converter.exe"}
+          if set(files) != expected:
+              raise SystemExit(f"evidence files mismatch: {sorted(files)}")
+
+          work = Path(".build/package")
+          provenance_path = work / "upstream" / "x86_64-pc-windows-msvc.json"
+          provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+          artifacts = provenance.setdefault("artifacts", {})
+          authenticode = []
+          for policy in sorted(expected):
+              record = files[policy]
+              sig = record.get("signature") or {}
+              if (sig.get("valid") is not True or sig.get("timestamped") is not True
+                      or record.get("original_sha256") == record.get("signed_sha256")):
+                  raise SystemExit(f"{policy} signature evidence is incomplete")
+              signed = root / "signed" / policy
+              original = root / "original" / policy
+              if not signed.is_file() or not original.is_file():
+                  raise SystemExit(f"missing signed payload for {policy}")
+              if hashlib.sha256(signed.read_bytes()).hexdigest() != record["signed_sha256"]:
+                  raise SystemExit(f"{policy} signed hash mismatch")
+              if hashlib.sha256(original.read_bytes()).hexdigest() != record["original_sha256"]:
+                  raise SystemExit(f"{policy} original hash mismatch")
+              target = work / policy
+              target.parent.mkdir(parents=True, exist_ok=True)
+              if target.is_file():
+                  if hashlib.sha256(target.read_bytes()).hexdigest() != record["original_sha256"]:
+                      raise SystemExit(f"{policy} packaged bytes differ from signed input")
+              elif policy == "bin/Windows/converter.exe":
+                  committed = Path("Ai00/Resources/bin/Windows/converter.exe")
+                  if hashlib.sha256(committed.read_bytes()).hexdigest() != record["original_sha256"]:
+                      raise SystemExit("converter.exe committed bytes differ from signed input")
+              else:
+                  raise SystemExit(f"missing packaged file for {policy}")
+              shutil.copyfile(signed, target)
+              if policy in artifacts:
+                  artifacts[policy] = record["signed_sha256"]
+              authenticode.append({
+                  "path": policy,
+                  "original_sha256": record["original_sha256"],
+                  "signed_sha256": record["signed_sha256"],
+                  "signer": sig.get("subject"),
+              })
+          provenance["authenticode"] = {
+              "signed": True,
+              "signer": "miyako/4d-windows-signing",
+              "files": authenticode,
+          }
+          provenance_path.write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+          per_file = dict(evidence)
+          per_file["files"] = [files[p] for p in sorted(expected)]
+          (work / "signing-evidence.json").write_text(
+              json.dumps(per_file, indent=2) + "\n", encoding="utf-8")
+          print("Repacked Windows resources with signed executables")
+          PY
+      - name: Upload signed Windows resource package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: server-x86_64-pc-windows-msvc-signed
+          path: .build/package
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [server, windows-sign-package]
+    if: >-
+      always() && needs.server.result == 'success' &&
+      (needs.windows-sign-package.result == 'success' ||
+      needs.windows-sign-package.result == 'skipped') &&
+      github.event.inputs.use_self_hosted != 'true'
     permissions: write-all
     runs-on: [macos-latest]
     steps:
@@ -65,9 +236,28 @@ jobs:
       - name: Stage source-built server resources
         uses: actions/download-artifact@v4
         with:
-          pattern: server-*
+          name: server-aarch64-apple-darwin
           path: Ai00/Resources
-          merge-multiple: true
+
+      - name: Stage source-built server resources (x86_64)
+        uses: actions/download-artifact@v4
+        with:
+          name: server-x86_64-apple-darwin
+          path: Ai00/Resources
+
+      - name: Stage signed Windows server resources
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@v4
+        with:
+          name: server-x86_64-pc-windows-msvc-signed
+          path: Ai00/Resources
+
+      - name: Stage unsigned Windows server resources
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/download-artifact@v4
+        with:
+          name: server-x86_64-pc-windows-msvc
+          path: Ai00/Resources
 
       - name: Verify all release targets are present
         run: python3 scripts/verify-resources.py
@@ -144,8 +334,12 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}    
 
   publish-locally:
-    needs: server
-    if: ${{ github.event.inputs.use_self_hosted == 'true' }}
+    needs: [server, windows-sign-package]
+    if: >-
+      always() && needs.server.result == 'success' &&
+      (needs.windows-sign-package.result == 'success' ||
+      needs.windows-sign-package.result == 'skipped') &&
+      github.event.inputs.use_self_hosted == 'true'
     permissions: write-all
     runs-on: [self-hosted, macos]
     steps:
@@ -168,9 +362,28 @@ jobs:
       - name: Stage source-built server resources
         uses: actions/download-artifact@v4
         with:
-          pattern: server-*
+          name: server-aarch64-apple-darwin
           path: Ai00/Resources
-          merge-multiple: true
+
+      - name: Stage source-built server resources (x86_64)
+        uses: actions/download-artifact@v4
+        with:
+          name: server-x86_64-apple-darwin
+          path: Ai00/Resources
+
+      - name: Stage signed Windows server resources
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/download-artifact@v4
+        with:
+          name: server-x86_64-pc-windows-msvc-signed
+          path: Ai00/Resources
+
+      - name: Stage unsigned Windows server resources
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/download-artifact@v4
+        with:
+          name: server-x86_64-pc-windows-msvc
+          path: Ai00/Resources
 
       - name: Verify all release targets are present
         run: python3 scripts/verify-resources.py
