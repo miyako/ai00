@@ -95,7 +95,7 @@ jobs:
       unsigned-artifact-digest: ${{ needs.windows-sign-input.outputs.artifact-digest }}
 
   windows-sign-package:
-    needs: [server, windows-sign]
+    needs: [server, windows-sign-input, windows-sign]
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
