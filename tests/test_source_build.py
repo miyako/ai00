@@ -136,8 +136,9 @@ class SourceBuildTests(unittest.TestCase):
 
     def test_packaging_paths_both_consume_source_artifacts(self):
         workflow = (ROOT / ".github/workflows/publish.yml").read_text()
-        self.assertEqual(workflow.count("needs: server"), 2)
-        self.assertEqual(workflow.count("pattern: server-*"), 2)
+        self.assertEqual(workflow.count("needs: [server, windows-sign-package]"), 2)
+        self.assertEqual(workflow.count("Stage signed Windows server resources"), 2)
+        self.assertEqual(workflow.count("Stage unsigned Windows server resources"), 2)
         self.assertEqual(workflow.count("run: python3 scripts/verify-resources.py"), 2)
         self.assertEqual(workflow.count("run: python3 scripts/restore-components.py"), 2)
         self.assertEqual(workflow.count('test -s "$PRODUCT_PATH/Ai00.4DZ"'), 2)
